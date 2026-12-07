@@ -1672,9 +1672,10 @@ mod tests {
     }
 
     const TEST_MNEMONIC: &str = "test test test test test test test test test test test junk";
-    /// The mainnet `EraMultisigValidator`, and the one the era-contracts unit tests deploy (chain 31337).
+    /// The mainnet `EraMultisigValidator`, and the one the era-contracts unit tests deploy (chain 31337) at
+    /// `makeAddr("en2faTestValidator")`.
     const MAINNET_VALIDATOR: &str = "0xdC26B08F0335b68721F64001C38b05D0BC9B539d";
-    const CONTRACT_TESTS_VALIDATOR: &str = "0x03A6a84cD762D9707A21605b548aaaB891562aAb";
+    const CONTRACT_TESTS_VALIDATOR: &str = "0x424264EE7243df612d20D90D1f93105E151e3cC9";
 
     /// Key 1 of the test pool approving the vector hash, for the era-contracts unit tests' validator
     /// (`test_approveHash_acceptsEn2faServerApproval` pins the same digest and signature) and for the
@@ -1688,9 +1689,9 @@ mod tests {
             (
                 CONTRACT_TESTS_VALIDATOR,
                 31337,
-                "0x18aae3b119c367e6af39cf1dc7383702a2d540cd2611e830f4d5227ed53fb0bb",
-                "8c0bd96147d3e2d1d021c0586c26f3920dd30f057bd3efc75a6fecb038cbff1a\
-                 31e692a40203dfa03318fcef1513f4eaa0cdf0aa446b6f8ce84d6d505fa8c24a1c",
+                "0xa62ae9d396c46b74caf78f2c208d2946d6ba910d80617d5f362392142fc5e2a4",
+                "5ac6e4f05a82d8062d71350cc26a934c46cb38ae71b438eb4943be5fa2bb5a0f\
+                 7e2ccf99a98cb21045686b5f4d8e04a25f25a0358d616801f9422645b470b94e1b",
             ),
             (
                 MAINNET_VALIDATOR,
