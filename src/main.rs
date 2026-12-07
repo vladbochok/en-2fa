@@ -21,7 +21,7 @@ use crate::merkle::{
     L1FetchConfig, MiniMerkleTree, initialize_merkle_tree, prepare_merkle_up_to_priority_op,
 };
 mod one_time_keys;
-use crate::one_time_keys::{KeyPool, key_leaf, process_proof};
+use crate::one_time_keys::{KeyPool, key_leaf, key_passphrase, process_proof};
 mod utils;
 
 abigen!(
@@ -130,8 +130,9 @@ struct Args {
     #[arg(long, env = "PK", required = true, hide_env_values = true)]
     pk: Option<String>,
 
-    /// BIP-39 mnemonic of this node's one-time signing keys. Dedicate it to this validator: its keys
-    /// must never sign anything else.
+    /// BIP-39 mnemonic of this node's one-time signing keys. Its keys must never sign anything else.
+    /// The pool is bound to VALIDATOR_ADDRESS and L1_CHAIN_ID, so the mnemonic gives unrelated keys
+    /// for any other validator.
     #[arg(long, env = "SIGNER_MNEMONIC", required = true, hide_env_values = true)]
     signer_mnemonic: Option<String>,
 
@@ -160,9 +161,14 @@ struct Args {
     #[arg(long, env = "CHAIN_PROTOCOL_VERSION")]
     chain_protocol_version: Option<u16>,
 
-    /// Address of the ExecutionMultisigValidator contract
+    /// Address of the ExecutionMultisigValidator contract. The one-time keys are bound to it.
     #[arg(long, env = "VALIDATOR_ADDRESS", required = true)]
     validator_address: Option<String>,
+
+    /// Chain id of the L1 the validator is on (1 for Ethereum mainnet). The one-time keys are bound to
+    /// it, and the node checks that ETH_RPC_URL serves this chain.
+    #[arg(long, env = "L1_CHAIN_ID", required = true)]
+    l1_chain_id: Option<u64>,
 
     /// Settlement fee payer — the trailing `settlementFeePayer` argument of the v31+
     /// `executeBatchesSharedBridge` calldata. It is a pure off-chain eth_sender config value with no
@@ -182,7 +188,8 @@ struct Args {
     #[arg(long, env = "L1_PRIORITY_SCAN_FROM_BLOCK", default_value_t = 0)]
     l1_priority_scan_from_block: u64,
 
-    /// Number of L1 blocks per `eth_getLogs` request during the priority-op backfill scan.
+    /// Number of L1 blocks per `eth_getLogs` request, in the priority-op backfill scan and when looking
+    /// up the approval that used a one-time key.
     #[arg(long, env = "L1_LOG_SCAN_CHUNK", default_value_t = 10_000)]
     l1_log_scan_chunk: u64,
 }
@@ -190,7 +197,8 @@ struct Args {
 #[derive(clap::Subcommand, Debug)]
 enum Command {
     /// Print the Merkle root of the one-time key pool and exit. The validator owner makes this node a
-    /// member by adding the root with `changeExecutionMultisigMember`. Needs only the SIGNER_* settings.
+    /// member by adding the root with `changeExecutionMultisigMember`. Needs only the SIGNER_*
+    /// settings, VALIDATOR_ADDRESS and L1_CHAIN_ID.
     KeysRoot,
 }
 
@@ -205,7 +213,26 @@ fn required<'a>(value: &'a Option<String>, name: &str) -> Result<&'a str> {
 struct OneTimeSigner {
     pool: KeyPool,
     next_key: usize,
+    /// The newest approval of the keys root when the node started, while the node has not shown it is
+    /// its own. The node signs nothing until it has.
+    unattributed: Option<UnattributedApproval>,
 }
+
+/// An approval made with one of this node's keys before it started.
+struct UnattributedApproval {
+    key_index: usize,
+    key: Address,
+    approval: KeyApproval,
+}
+
+/// The `HashApproved` event of the approval that used a one-time key.
+struct KeyApproval {
+    hash: H256,
+    tx: H256,
+}
+
+/// `HashApproved(bytes32 indexed keysRoot, address indexed key, bytes32 indexed hash)`.
+const HASH_APPROVED_EVENT: &str = "HashApproved(bytes32,address,bytes32)";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -219,19 +246,33 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
 
+    // The pool is bound to the validator and the L1 chain, so printing its root needs them too.
+    let validator_addr = parse_address(required(&args.validator_address, "VALIDATOR_ADDRESS")?)
+        .context("Bad VALIDATOR_ADDRESS")?;
+    let l1_chain_id = args
+        .l1_chain_id
+        .ok_or_else(|| anyhow!("L1_CHAIN_ID is required"))?;
+
     let started = std::time::Instant::now();
     // dotenvy needs the phrase quoted, and `docker run --env-file` keeps the quotes.
     let mnemonic = required(&args.signer_mnemonic, "SIGNER_MNEMONIC")?
         .trim()
         .trim_matches(|c| c == '"' || c == '\'');
-    let pool = KeyPool::derive(mnemonic, args.signer_first_account, args.signer_pool_size)
-        .context("Failed to derive the one-time key pool")?;
+    let pool = KeyPool::derive(
+        mnemonic,
+        &key_passphrase(l1_chain_id, validator_addr),
+        args.signer_first_account,
+        args.signer_pool_size,
+    )
+    .context("Failed to derive the one-time key pool")?;
 
     // Only the root goes to stdout, so that scripts can capture it.
     if let Some(Command::KeysRoot) = args.command {
         eprintln!(
-            "{} keys, {} to {}",
+            "{} keys for validator {:?} on L1 chain {}, {} to {}",
             pool.len(),
+            validator_addr,
+            l1_chain_id,
             pool.derivation_path(0),
             pool.derivation_path(pool.len() - 1)
         );
@@ -267,6 +308,11 @@ async fn main() -> Result<()> {
         .await
         .context("Failed to fetch Ethereum chain id")?
         .as_u64();
+    if chain_id != l1_chain_id {
+        return Err(anyhow!(
+            "ETH_RPC_URL serves chain {chain_id}, but L1_CHAIN_ID is {l1_chain_id}"
+        ));
+    }
 
     let wallet: LocalWallet = required(&args.pk, "PK")?
         .parse::<LocalWallet>()
@@ -277,8 +323,6 @@ async fn main() -> Result<()> {
     info!(%chain_id, %sender_addr, "Ethereum transaction sender ready");
 
     let client = Arc::new(SignerMiddleware::new(eth_provider.clone(), wallet));
-    let validator_addr = parse_address(required(&args.validator_address, "VALIDATOR_ADDRESS")?)
-        .context("Bad VALIDATOR_ADDRESS")?;
     let contract = ExecutionMultisigValidator::new(validator_addr, client.clone());
 
     // --- Basic contract sanity checks (on Ethereum mainnet) ---
@@ -308,7 +352,35 @@ async fn main() -> Result<()> {
         remaining = pool.len() - next_key,
         "Found the first unused one-time key"
     );
-    let mut signer = OneTimeSigner { pool, next_key };
+    let mut signer = OneTimeSigner {
+        pool,
+        next_key,
+        unattributed: None,
+    };
+
+    // On a restart the node starts after the newest used key. If someone else used it (the node stops
+    // when it sees that), their approval stays on chain: the node signs nothing until it has shown
+    // that the newest approval is its own.
+    if let Some(key_index) = next_key.checked_sub(1) {
+        let key = signer.pool.address(key_index);
+        let approval = find_key_approval(&contract, keys_root, key, args.l1_log_scan_chunk).await?;
+        if has_quorum(&contract, approval.hash).await? {
+            info!(key_index, hash = ?approval.hash, "The newest approval of this keys root has a quorum");
+        } else {
+            info!(
+                key_index,
+                hash = ?approval.hash,
+                tx = ?approval.tx,
+                "The newest approval of this keys root must be for a batch this node approves; \
+                 checking before signing"
+            );
+            signer.unattributed = Some(UnattributedApproval {
+                key_index,
+                key,
+                approval,
+            });
+        }
+    }
 
     let threshold = contract.threshold().call().await.unwrap_or_default();
     info!(%threshold, "Contract threshold read");
@@ -463,6 +535,15 @@ async fn run_single_batch(
     let approved_hash =
         compute_eip712_hash(contract.address(), chain_id, chain_address, from_batch, to_batch, &batch_data);
 
+    if signer
+        .unattributed
+        .as_ref()
+        .is_some_and(|unattributed| unattributed.approval.hash == approved_hash)
+    {
+        info!(batch=%l1_batch_number, "The newest approval of this keys root is this node's approval of this batch");
+        signer.unattributed = None;
+    }
+
     // check already signed (on Ethereum mainnet)
     let keys_root = signer.pool.root();
     let already = approval_recorded(&contract, keys_root, approved_hash).await?;
@@ -548,7 +629,13 @@ async fn run_single_batch(
         "Approving hash (tx on Ethereum mainnet)"
     );
 
-    let key_index = next_unused_key(&contract, signer).await?;
+    ensure_newest_approval_attributed(&contract, signer).await?;
+    let Some(key_index) =
+        next_unused_key(&contract, signer, approved_hash, args.l1_log_scan_chunk).await?
+    else {
+        info!(batch=%l1_batch_number, hash=%approved_hash, "Approval landed meanwhile; skipping");
+        return Ok(());
+    };
     let key = signer.pool.address(key_index);
     let proof = signer.pool.proof(key_index);
     if process_proof(key_leaf(key), &proof) != keys_root {
@@ -682,33 +769,172 @@ async fn find_first_unused_key(
     Ok(low)
 }
 
-/// Returns the first key from `signer.next_key` on that no approval has used yet.
+/// The key to approve `hash` with: `signer.next_key`, if no approval has used it. If an approval of
+/// `hash` used it, that approval is this node's, sent before a restart: returns `None`, as `hash` is
+/// approved. Any other use is an error: the node signs with its keys in order and only `hash` with
+/// this one, so someone else holds the key.
 async fn next_unused_key(
     contract: &ExecutionMultisigValidator<SignerMiddleware<Provider<Http>, LocalWallet>>,
     signer: &mut OneTimeSigner,
-) -> Result<usize> {
-    while signer.next_key < signer.pool.len() {
-        let key = signer.pool.address(signer.next_key);
-        let used = contract
-            .used_keys(key)
-            .call()
-            .await
-            .context("Failed to read usedKeys")?;
-        if !used {
-            return Ok(signer.next_key);
-        }
-        warn!(
-            key_index = signer.next_key,
-            %key,
-            "One-time key was used by an approval this node did not expect; skipping it"
-        );
-        signer.next_key += 1;
+    hash: H256,
+    scan_chunk: u64,
+) -> Result<Option<usize>> {
+    let key_index = signer.next_key;
+    if key_index >= signer.pool.len() {
+        return Err(anyhow!(
+            "All {} one-time keys of keys root {:?} are used: rotate to a new pool",
+            signer.pool.len(),
+            signer.pool.root()
+        ));
+    }
+    let key = signer.pool.address(key_index);
+    let used = contract
+        .used_keys(key)
+        .call()
+        .await
+        .context("Failed to read usedKeys")?;
+    if !used {
+        return Ok(Some(key_index));
+    }
+    let approval = find_key_approval(contract, signer.pool.root(), key, scan_chunk).await?;
+    if approval.hash == hash {
+        signer.next_key = key_index + 1;
+        return Ok(None);
     }
     Err(anyhow!(
-        "All {} one-time keys of keys root {:?} are used: rotate to a new pool",
-        signer.pool.len(),
+        "One-time key {} ({:?}) approved hash {:?} in tx {:?}, but this node uses it only for hash {:?}: \
+         someone else holds the key. Keep this node stopped and have the validator owner remove keys \
+         root {:?}",
+        key_index,
+        key,
+        approval.hash,
+        approval.tx,
+        hash,
         signer.pool.root()
     ))
+}
+
+/// Refuses to sign while the newest approval from before the node started is unexplained: not for a
+/// batch this node has approved since, and not approved by a quorum. Someone else may hold its key.
+async fn ensure_newest_approval_attributed(
+    contract: &ExecutionMultisigValidator<SignerMiddleware<Provider<Http>, LocalWallet>>,
+    signer: &mut OneTimeSigner,
+) -> Result<()> {
+    let Some(unattributed) = &signer.unattributed else {
+        return Ok(());
+    };
+    if has_quorum(contract, unattributed.approval.hash).await? {
+        signer.unattributed = None;
+        return Ok(());
+    }
+    Err(anyhow!(
+        "The newest approval of keys root {:?} may not be this node's: one-time key {} ({:?}) approved \
+         hash {:?} in tx {:?}, which is not for a batch this node approves and has no quorum. Someone \
+         else may hold the key: keep this node stopped and have the validator owner remove the keys root",
+        signer.pool.root(),
+        unattributed.key_index,
+        unattributed.key,
+        unattributed.approval.hash,
+        unattributed.approval.tx
+    ))
+}
+
+/// Whether a quorum of the current members approved `hash`. Such a hash is an execution the members
+/// agreed on, whoever made each approval: every executed batch's hash has one.
+async fn has_quorum(
+    contract: &ExecutionMultisigValidator<SignerMiddleware<Provider<Http>, LocalWallet>>,
+    hash: H256,
+) -> Result<bool> {
+    let threshold = contract
+        .threshold()
+        .call()
+        .await
+        .context("Failed to read threshold")?;
+    let approvals = contract
+        .get_approvals(hash.into())
+        .call()
+        .await
+        .context("Failed to read getApprovals")?;
+    Ok(!threshold.is_zero() && approvals >= threshold)
+}
+
+/// The approval that used `key`, found from its `HashApproved` event. A key's approval is usually
+/// recent, so the scan goes back from the head.
+async fn find_key_approval(
+    contract: &ExecutionMultisigValidator<SignerMiddleware<Provider<Http>, LocalWallet>>,
+    keys_root: H256,
+    key: Address,
+    scan_chunk: u64,
+) -> Result<KeyApproval> {
+    let client = contract.client();
+    let latest = client
+        .get_block_number()
+        .await
+        .context("Failed to read the L1 block number")?
+        .as_u64();
+    let filter = Filter::new()
+        .address(contract.address())
+        .topic0(H256(ethers::utils::keccak256(HASH_APPROVED_EVENT)))
+        .topic1(keys_root)
+        .topic2(H256::from(key));
+    let approval = scan_back(latest, scan_chunk, |from, to| {
+        let filter = filter.clone().from_block(from).to_block(to);
+        let client = client.clone();
+        async move {
+            let logs = client.get_logs(&filter).await.with_context(|| {
+                format!("get_logs for HashApproved over L1 blocks {from}..={to}")
+            })?;
+            // A key approves once, so there is at most one.
+            let Some(log) = logs.last() else {
+                return Ok(None);
+            };
+            let hash = *log
+                .topics
+                .get(3)
+                .ok_or_else(|| anyhow!("HashApproved log without a hash topic"))?;
+            let tx = log
+                .transaction_hash
+                .ok_or_else(|| anyhow!("HashApproved log without a transaction hash"))?;
+            Ok(Some(KeyApproval { hash, tx }))
+        }
+    })
+    .await?;
+    approval.ok_or_else(|| {
+        anyhow!(
+            "No HashApproved event of keys root {keys_root:?} for one-time key {key:?}, which \
+             usedKeys reports as used"
+        )
+    })
+}
+
+/// Scans the blocks from `latest` back to 0 with `fetch`, at most `chunk` blocks per call, and
+/// returns the first thing it finds. Providers cap the block range of `eth_getLogs`, so a failed call
+/// is retried with half the range, down to a single block.
+async fn scan_back<T, F, Fut>(latest: u64, chunk: u64, mut fetch: F) -> Result<Option<T>>
+where
+    F: FnMut(u64, u64) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<T>>>,
+{
+    let mut chunk = chunk.max(1);
+    let mut to = latest;
+    loop {
+        let from = to.saturating_sub(chunk - 1);
+        match fetch(from, to).await {
+            Ok(Some(found)) => return Ok(Some(found)),
+            Ok(None) if from == 0 => return Ok(None),
+            Ok(None) => to = from - 1,
+            Err(error) if chunk > 1 => {
+                debug!(
+                    from,
+                    to,
+                    error = format!("{error:#}"),
+                    "Log query failed; retrying with half the range"
+                );
+                chunk /= 2;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn parse_address(s: &str) -> Result<Address> {
@@ -1683,7 +1909,7 @@ mod tests {
     /// `cast wallet sign --no-hash`.
     #[test]
     fn test_approval_vectors() {
-        let pool = KeyPool::derive(TEST_MNEMONIC, 0, 5).unwrap();
+        let pool = KeyPool::derive(TEST_MNEMONIC, "", 0, 5).unwrap();
         let hash = H256(ethers::utils::keccak256("en-2fa one-time key vector"));
         let vectors = [
             (
@@ -1717,6 +1943,79 @@ mod tests {
             );
             assert_eq!(signed.recover(computed).unwrap(), pool.address(1));
         }
+    }
+
+    /// The topic the node filters on is the contract's `HashApproved` event: `cast keccak` of its
+    /// signature, as in era-contracts' `l1-contracts/selectors`.
+    #[test]
+    fn test_hash_approved_topic() {
+        assert_eq!(
+            H256(ethers::utils::keccak256(HASH_APPROVED_EVENT)),
+            H256::from_str("0x25fedcdf38a5cbee0b5625c14a2131de38b757b71244fada0f950855a388e538")
+                .unwrap()
+        );
+    }
+
+    /// `scan_back` against a fake provider that rejects ranges over `limit` blocks and has one log.
+    async fn scan_fake(
+        latest: u64,
+        chunk: u64,
+        limit: u64,
+        log_at: Option<u64>,
+    ) -> (Result<Option<u64>>, Vec<(u64, u64)>) {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let result = scan_back(latest, chunk, |from, to| {
+            calls.borrow_mut().push((from, to));
+            let result = if to - from + 1 > limit {
+                Err(anyhow!("range too large"))
+            } else {
+                Ok(log_at.filter(|block| (from..=to).contains(block)))
+            };
+            async move { result }
+        })
+        .await;
+        (result, calls.into_inner())
+    }
+
+    #[tokio::test]
+    async fn test_scan_back() {
+        // Found in the newest range: one call.
+        let (found, calls) = scan_fake(25, 10, u64::MAX, Some(20)).await;
+        assert_eq!(found.unwrap(), Some(20));
+        assert_eq!(calls, [(16, 25)]);
+
+        // Ranges go back to block 0 and cover every block once.
+        let (found, calls) = scan_fake(25, 10, u64::MAX, None).await;
+        assert!(found.unwrap().is_none());
+        assert_eq!(calls, [(16, 25), (6, 15), (0, 5)]);
+        let (_, calls) = scan_fake(1_000_003, 10_000, u64::MAX, None).await;
+        assert_eq!(
+            calls.iter().map(|(from, to)| to - from + 1).sum::<u64>(),
+            1_000_004
+        );
+
+        // A provider that caps the range at 5,000 blocks: halved once, then kept.
+        let (found, calls) = scan_fake(100_000, 10_000, 5_000, Some(88_000)).await;
+        assert_eq!(found.unwrap(), Some(88_000));
+        assert_eq!(
+            calls,
+            [
+                (90_001, 100_000),
+                (95_001, 100_000),
+                (90_001, 95_000),
+                (85_001, 90_000)
+            ]
+        );
+
+        // A zero chunk still makes progress.
+        let (found, calls) = scan_fake(1, 0, u64::MAX, Some(0)).await;
+        assert_eq!(found.unwrap(), Some(0));
+        assert_eq!(calls, [(1, 1), (0, 0)]);
+
+        // A provider that fails every call: the error comes back once the range is one block.
+        let (found, calls) = scan_fake(100, 8, 0, None).await;
+        assert!(found.is_err());
+        assert_eq!(calls, [(93, 100), (97, 100), (99, 100), (100, 100)]);
     }
 
     /// `compute_approval_digest` must agree with alloy's EIP-712 implementation.
@@ -1764,7 +2063,7 @@ mod tests {
         use ethers::abi::AbiEncode;
         use ethers::contract::EthCall;
 
-        let pool = KeyPool::derive(TEST_MNEMONIC, 0, 5).unwrap();
+        let pool = KeyPool::derive(TEST_MNEMONIC, "", 0, 5).unwrap();
         let hash = H256(ethers::utils::keccak256("en-2fa one-time key vector"));
         let validator = Address::from_str(MAINNET_VALIDATOR).unwrap();
         let digest = compute_approval_digest(validator, 1, pool.root(), hash);

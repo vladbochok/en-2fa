@@ -5,7 +5,10 @@
 //! public key is exposed only between its single signature and the approval that uses it up.
 //!
 //! Key `i` is derived from a BIP-39 mnemonic at `m/44'/60'/<first_account + i>'/0/0`. Each key has
-//! its own hardened account, so no extended public key reveals the others, and `cast wallet address
+//! its own hardened account, so no extended public key reveals the others. The node binds its pool to
+//! one validator through the BIP-39 passphrase, `<chain id>:<validator>` (see [`key_passphrase`]): a
+//! mnemonic reused for another validator or chain gives unrelated keys, so an approval on one never
+//! exposes a key that is still unused on the other. `cast wallet address --mnemonic-passphrase
 //! --mnemonic-derivation-path` derives the same addresses. The tree is OpenZeppelin's
 //! `StandardMerkleTree.of(keys.map(k => [k]), ["address"])`, which `approveHash` verifies.
 
@@ -20,6 +23,12 @@ use ethers::signers::{LocalWallet, Signer};
 use ethers::types::{Address, H256, Signature};
 use ethers::utils::keccak256;
 
+/// The BIP-39 passphrase that binds a pool to the validator at `validator` on L1 chain `chain_id`:
+/// `<chain id>:<validator>`, the address in lowercase hex with `0x`.
+pub fn key_passphrase(chain_id: u64, validator: Address) -> String {
+    format!("{chain_id}:0x{}", hex::encode(validator.as_bytes()))
+}
+
 /// A pool of one-time keys and the Merkle tree committing to their addresses.
 pub struct KeyPool {
     /// Extended key at `m/44'/60'`, the parent of every key's hardened account.
@@ -30,8 +39,9 @@ pub struct KeyPool {
 }
 
 impl KeyPool {
-    /// Derives `size` keys starting at hardened account `first_account`.
-    pub fn derive(phrase: &str, first_account: u32, size: u32) -> Result<Self> {
+    /// Derives `size` keys starting at hardened account `first_account`, with BIP-39 passphrase
+    /// `passphrase`: the node passes [`key_passphrase`] of its validator.
+    pub fn derive(phrase: &str, passphrase: &str, first_account: u32, size: u32) -> Result<Self> {
         ensure!(size > 0, "the key pool must hold at least one key");
         ensure!(
             first_account
@@ -45,7 +55,7 @@ impl KeyPool {
         let mnemonic = Mnemonic::<English>::new_from_phrase(&phrase)
             .map_err(|_| anyhow!("the signer mnemonic is not a valid BIP-39 English phrase"))?;
         let coin_key = mnemonic
-            .derive_key("m/44'/60'", None)
+            .derive_key("m/44'/60'", Some(passphrase))
             .map_err(|_| anyhow!("failed to derive m/44'/60' from the signer mnemonic"))?;
 
         let mut pool = Self {
@@ -237,10 +247,12 @@ mod tests {
         values.iter().map(|v| H256::from_str(v).unwrap()).collect()
     }
 
-    /// Expected values from `cast wallet address --mnemonic-derivation-path "m/44'/60'/<i>'/0/0"`.
+    /// Expected values from `cast wallet address --mnemonic-derivation-path "m/44'/60'/<i>'/0/0"`. With
+    /// an empty passphrase, which BIP-39 treats as none, these are also the keys the era-contracts tests
+    /// derive.
     #[test]
     fn derives_the_same_addresses_as_cast() {
-        let pool = KeyPool::derive(TEST_MNEMONIC, 0, 5).unwrap();
+        let pool = KeyPool::derive(TEST_MNEMONIC, "", 0, 5).unwrap();
         assert_eq!(
             pool.addresses,
             addresses(&[
@@ -253,7 +265,7 @@ mod tests {
         );
         assert_eq!(pool.derivation_path(4), "m/44'/60'/4'/0/0");
 
-        let pool = KeyPool::derive(TEST_MNEMONIC, 1000, 3).unwrap();
+        let pool = KeyPool::derive(TEST_MNEMONIC, "", 1000, 3).unwrap();
         assert_eq!(
             pool.addresses,
             addresses(&[
@@ -265,11 +277,63 @@ mod tests {
         assert_eq!(pool.derivation_path(2), "m/44'/60'/1002'/0/0");
     }
 
+    /// A pool depends on the chain and validator it is bound to. Expected values from `cast wallet
+    /// address --mnemonic-passphrase <passphrase> --mnemonic-derivation-path "m/44'/60'/<i>'/0/0"`.
+    #[test]
+    fn binds_keys_to_the_chain_and_validator() {
+        let mainnet = Address::from_str("0xdC26B08F0335b68721F64001C38b05D0BC9B539d").unwrap();
+        let stage = Address::from_str("0x7De650653744Aa36eB6de0b384073fc3Cfe03275").unwrap();
+        assert_eq!(
+            key_passphrase(1, mainnet),
+            "1:0xdc26b08f0335b68721f64001c38b05d0bc9b539d"
+        );
+
+        let derive = |chain_id, validator| {
+            KeyPool::derive(TEST_MNEMONIC, &key_passphrase(chain_id, validator), 0, 2).unwrap()
+        };
+        let pools = [
+            derive(1, mainnet),
+            derive(11_155_111, mainnet),
+            derive(1, stage),
+        ];
+        let expected = [
+            addresses(&[
+                "0xf8aed7E582a325d73e9071C9e28274a0672183DE",
+                "0xe1AA9EF081B655729E3EA35F7b3E5657366bb3DD",
+            ]),
+            addresses(&[
+                "0x458B4347bd02ab66b163af4E6F2ABf20C7721dbE",
+                "0x58ae0d3C7598136eD2F3eb2Ce9C615648859A07E",
+            ]),
+            addresses(&[
+                "0x7201D1228d316f7cC4f3F2CeA452fcE22Ea35E72",
+                "0xdFc7F279bA8AC46e09b76414872eB62eFb3F9D2a",
+            ]),
+        ];
+        for (pool, expected) in pools.iter().zip(&expected) {
+            assert_eq!(&pool.addresses, expected);
+        }
+        // No key and no root is shared with another binding, or with the unbound pool.
+        let unbound = KeyPool::derive(TEST_MNEMONIC, "", 0, 2).unwrap();
+        let mut keys: Vec<Address> = unbound.addresses.clone();
+        let mut roots = vec![unbound.root()];
+        for pool in &pools {
+            keys.extend(&pool.addresses);
+            roots.push(pool.root());
+        }
+        keys.sort();
+        keys.dedup();
+        roots.sort();
+        roots.dedup();
+        assert_eq!(keys.len(), 8);
+        assert_eq!(roots.len(), 4);
+    }
+
     /// Expected values from OpenZeppelin's `StandardMerkleTree.of(keys.map(k => [k]), ["address"])`
     /// over the addresses above.
     #[test]
     fn tree_matches_openzeppelin_standard_merkle_tree() {
-        let pool = KeyPool::derive(TEST_MNEMONIC, 0, 5).unwrap();
+        let pool = KeyPool::derive(TEST_MNEMONIC, "", 0, 5).unwrap();
         let root =
             H256::from_str("0xfef0cf5a93f4da64d140ce2c8a71770564d2b58847e693f4a2e5b3606dc075df")
                 .unwrap();
@@ -304,7 +368,7 @@ mod tests {
             assert_eq!(process_proof(key_leaf(pool.address(index)), &proof), root);
         }
 
-        let pool = KeyPool::derive(TEST_MNEMONIC, 1000, 3).unwrap();
+        let pool = KeyPool::derive(TEST_MNEMONIC, "", 1000, 3).unwrap();
         assert_eq!(
             pool.root(),
             H256::from_str("0x4215223c744a0aa21b5c84dab79059729ec64da12bdb9298c1d14a1c7454aae7")
@@ -312,7 +376,7 @@ mod tests {
         );
 
         // A single key is its own root, with an empty proof.
-        let pool = KeyPool::derive(TEST_MNEMONIC, 0, 1).unwrap();
+        let pool = KeyPool::derive(TEST_MNEMONIC, "", 0, 1).unwrap();
         assert_eq!(
             pool.root(),
             H256::from_str("0xd791b4384f11048b2330e9ec924a5c80226526b5e9d7f65537637981af4d404f")
@@ -324,7 +388,7 @@ mod tests {
     /// The expected signature is `cast wallet sign --no-hash` of the same hash with the same key.
     #[test]
     fn signs_like_cast() {
-        let pool = KeyPool::derive(TEST_MNEMONIC, 0, 5).unwrap();
+        let pool = KeyPool::derive(TEST_MNEMONIC, "", 0, 5).unwrap();
         let hash = H256(keccak256("en-2fa one-time key vector"));
         assert_eq!(
             hash,
@@ -350,7 +414,7 @@ mod tests {
             16,
         )
         .unwrap();
-        let pool = KeyPool::derive(TEST_MNEMONIC, 0, 5).unwrap();
+        let pool = KeyPool::derive(TEST_MNEMONIC, "", 0, 5).unwrap();
         for index in 0..pool.len() {
             for message in 0..8u8 {
                 let signature = pool.sign(index, H256(keccak256([message]))).unwrap();
@@ -364,7 +428,7 @@ mod tests {
     #[test]
     fn accepts_a_mnemonic_with_extra_whitespace() {
         let messy = format!("  {}\n", TEST_MNEMONIC.replace(' ', "   "));
-        let pool = KeyPool::derive(&messy, 0, 1).unwrap();
+        let pool = KeyPool::derive(&messy, "", 0, 1).unwrap();
         assert_eq!(
             pool.address(0),
             Address::from_str("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266").unwrap()
@@ -373,11 +437,11 @@ mod tests {
 
     #[test]
     fn rejects_invalid_configuration() {
-        assert!(KeyPool::derive(TEST_MNEMONIC, 0, 0).is_err());
-        assert!(KeyPool::derive(TEST_MNEMONIC, BIP32_HARDEN - 2, 3).is_err());
-        assert!(KeyPool::derive(TEST_MNEMONIC, u32::MAX, 1).is_err());
+        assert!(KeyPool::derive(TEST_MNEMONIC, "", 0, 0).is_err());
+        assert!(KeyPool::derive(TEST_MNEMONIC, "", BIP32_HARDEN - 2, 3).is_err());
+        assert!(KeyPool::derive(TEST_MNEMONIC, "", u32::MAX, 1).is_err());
         // The last hardened account is still usable.
-        assert!(KeyPool::derive(TEST_MNEMONIC, BIP32_HARDEN - 1, 1).is_ok());
+        assert!(KeyPool::derive(TEST_MNEMONIC, "", BIP32_HARDEN - 1, 1).is_ok());
     }
 
     /// A wrong word or checksum must fail without echoing the phrase into logs.
@@ -386,7 +450,7 @@ mod tests {
         let bad_checksum = "test test test test test test test test test test test test";
         let unknown_word = "test test test test test test test test test test test zzzzzz";
         for phrase in [bad_checksum, unknown_word] {
-            let error = format!("{:#}", KeyPool::derive(phrase, 0, 1).err().unwrap());
+            let error = format!("{:#}", KeyPool::derive(phrase, "", 0, 1).err().unwrap());
             assert!(!error.contains("test"), "error leaks the phrase: {error}");
         }
     }
