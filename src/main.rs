@@ -564,9 +564,12 @@ async fn run_single_batch(
         return Ok(());
     }
 
-    // The signature exposes the key's public key: from here on the key must be used up by an
+    // The key signs the approval digest, which ties the approval to this keys root, validator and
+    // chain. It is computed here rather than read from the RPC, so the RPC can't choose what the key
+    // signs. The signature exposes the key's public key: from here on the key must be used up by an
     // approval that lands. Until then, `next_unused_key` keeps returning it.
-    let signature = signer.pool.sign(key_index, approved_hash)?;
+    let digest = compute_approval_digest(contract.address(), chain_id, keys_root, approved_hash);
+    let signature = signer.pool.sign(key_index, digest)?;
     info!(key_index, %key, path = %signer.pool.derivation_path(key_index), "Signed with one-time key");
 
     // avoid temporary-lifetime issue: bind call first
@@ -755,21 +758,7 @@ fn compute_eip712_hash(
     to: U256,
     data: &Bytes,
 ) -> H256 {
-    // EIP712Domain typehash
-    let eip712domain_typehash = ethers::utils::keccak256(
-        b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",
-    );
-
-    // Domain separator
-    let name_hash = ethers::utils::keccak256(b"EraMultisigValidator");
-    let version_hash = ethers::utils::keccak256(b"1");
-    let domain_separator = ethers::utils::keccak256(ethers::abi::encode(&[
-        Token::FixedBytes(eip712domain_typehash.to_vec()),
-        Token::FixedBytes(name_hash.to_vec()),
-        Token::FixedBytes(version_hash.to_vec()),
-        Token::Uint(U256::from(chain_id)),
-        Token::Address(verifying_contract),
-    ]));
+    let domain_separator = eip712_domain_separator(verifying_contract, chain_id);
 
     // ExecuteBatches typehash
     let execute_batches_typehash = ethers::utils::keccak256(
@@ -786,13 +775,55 @@ fn compute_eip712_hash(
         Token::FixedBytes(data_hash.to_vec()),
     ]));
 
-    // Final EIP-712 hash: keccak256("\x19\x01" || domainSeparator || structHash)
+    eip712_digest(domain_separator, struct_hash)
+}
+
+/// The digest a one-time key signs to approve `hash` for `keys_root`, as `EraMultisigValidator.approvalDigest`:
+/// the EIP-712 hash of `Approval(bytes32 keysRoot,bytes32 hash)`. The contract recovers the key from it rather
+/// than from `hash`, so a signature can't be used for another member, nor forged from the key's public key.
+fn compute_approval_digest(
+    verifying_contract: Address,
+    chain_id: u64,
+    keys_root: H256,
+    hash: H256,
+) -> H256 {
+    let approval_typehash = ethers::utils::keccak256(b"Approval(bytes32 keysRoot,bytes32 hash)");
+    let struct_hash = ethers::utils::keccak256(ethers::abi::encode(&[
+        Token::FixedBytes(approval_typehash.to_vec()),
+        Token::FixedBytes(keys_root.as_bytes().to_vec()),
+        Token::FixedBytes(hash.as_bytes().to_vec()),
+    ]));
+    eip712_digest(
+        eip712_domain_separator(verifying_contract, chain_id),
+        struct_hash,
+    )
+}
+
+/// The EIP-712 domain separator of the `EraMultisigValidator` at `verifying_contract`:
+/// `EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)` with
+/// name "EraMultisigValidator" and version "1".
+fn eip712_domain_separator(verifying_contract: Address, chain_id: u64) -> [u8; 32] {
+    let eip712domain_typehash = ethers::utils::keccak256(
+        b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",
+    );
+    let name_hash = ethers::utils::keccak256(b"EraMultisigValidator");
+    let version_hash = ethers::utils::keccak256(b"1");
+    ethers::utils::keccak256(ethers::abi::encode(&[
+        Token::FixedBytes(eip712domain_typehash.to_vec()),
+        Token::FixedBytes(name_hash.to_vec()),
+        Token::FixedBytes(version_hash.to_vec()),
+        Token::Uint(U256::from(chain_id)),
+        Token::Address(verifying_contract),
+    ]))
+}
+
+/// `keccak256("\x19\x01" || domainSeparator || structHash)`.
+fn eip712_digest(domain_separator: [u8; 32], struct_hash: [u8; 32]) -> H256 {
     let mut digest_input = Vec::with_capacity(2 + 32 + 32);
     digest_input.push(0x19);
     digest_input.push(0x01);
     digest_input.extend_from_slice(&domain_separator);
     digest_input.extend_from_slice(&struct_hash);
-
     H256::from(ethers::utils::keccak256(digest_input))
 }
 
@@ -1640,22 +1671,103 @@ mod tests {
         utils::decode_first_priority_op_paths(&payload);
     }
 
-    /// The approval for the `one_time_keys` test vector, encoded as `run_single_batch` sends it, must
+    const TEST_MNEMONIC: &str = "test test test test test test test test test test test junk";
+    /// The mainnet `EraMultisigValidator`, and the one the era-contracts unit tests deploy (chain 31337).
+    const MAINNET_VALIDATOR: &str = "0xdC26B08F0335b68721F64001C38b05D0BC9B539d";
+    const CONTRACT_TESTS_VALIDATOR: &str = "0x03A6a84cD762D9707A21605b548aaaB891562aAb";
+
+    /// Key 1 of the test pool approving the vector hash, for the era-contracts unit tests' validator
+    /// (`test_approveHash_acceptsEn2faServerApproval` pins the same digest and signature) and for the
+    /// mainnet validator. The expected values are from `cast keccak`, `cast abi-encode` and
+    /// `cast wallet sign --no-hash`.
+    #[test]
+    fn test_approval_vectors() {
+        let pool = KeyPool::derive(TEST_MNEMONIC, 0, 5).unwrap();
+        let hash = H256(ethers::utils::keccak256("en-2fa one-time key vector"));
+        let vectors = [
+            (
+                CONTRACT_TESTS_VALIDATOR,
+                31337,
+                "0x18aae3b119c367e6af39cf1dc7383702a2d540cd2611e830f4d5227ed53fb0bb",
+                "8c0bd96147d3e2d1d021c0586c26f3920dd30f057bd3efc75a6fecb038cbff1a\
+                 31e692a40203dfa03318fcef1513f4eaa0cdf0aa446b6f8ce84d6d505fa8c24a1c",
+            ),
+            (
+                MAINNET_VALIDATOR,
+                1,
+                "0x00b4c48cd5596bc8ab4afa77784e8dc05689f5266761b41603661d4f1e91a443",
+                "22dc4b332cea6530ed840d2dcbeab6de39817309ff6ad581155552122805eda1\
+                 17d9684234abfcbc496bb0b17cad123ff880175b817918079aa5cc95600afadf1b",
+            ),
+        ];
+        for (validator, chain_id, digest, signature) in vectors {
+            let validator = Address::from_str(validator).unwrap();
+            let computed = compute_approval_digest(validator, chain_id, pool.root(), hash);
+            assert_eq!(
+                computed,
+                H256::from_str(digest).unwrap(),
+                "digest on chain {chain_id}"
+            );
+            let signed = pool.sign(1, computed).unwrap();
+            assert_eq!(
+                hex::encode(signed.to_vec()),
+                signature,
+                "signature on chain {chain_id}"
+            );
+            assert_eq!(signed.recover(computed).unwrap(), pool.address(1));
+        }
+    }
+
+    /// `compute_approval_digest` must agree with alloy's EIP-712 implementation.
+    #[test]
+    fn test_approval_digest_matches_alloy_eip712() {
+        use alloy::sol_types::{Eip712Domain, SolStruct};
+        alloy::sol! {
+            struct Approval {
+                bytes32 keysRoot;
+                bytes32 hash;
+            }
+        }
+        let keys_root = H256(ethers::utils::keccak256("keys root"));
+        for (validator, chain_id) in [(MAINNET_VALIDATOR, 1u64), (CONTRACT_TESTS_VALIDATOR, 31337)]
+        {
+            for hash in [H256::zero(), H256(ethers::utils::keccak256("hash"))] {
+                let domain = Eip712Domain::new(
+                    Some("EraMultisigValidator".into()),
+                    Some("1".into()),
+                    Some(alloy::primitives::U256::from(chain_id)),
+                    Some(alloy::primitives::Address::from_str(validator).unwrap()),
+                    None,
+                );
+                let expected = Approval {
+                    keysRoot: keys_root.0.into(),
+                    hash: hash.0.into(),
+                }
+                .eip712_signing_hash(&domain);
+                let computed = compute_approval_digest(
+                    Address::from_str(validator).unwrap(),
+                    chain_id,
+                    keys_root,
+                    hash,
+                );
+                assert_eq!(computed.0, expected.0);
+            }
+        }
+    }
+
+    /// The mainnet approval from `test_approval_vectors`, encoded as `run_single_batch` sends it, must
     /// equal `cast calldata "approveHash(bytes32,bytes32,bytes,bytes32[])" ...` with the same
-    /// arguments. The era-contracts test `test_approveHash_acceptsEn2faServerApproval` accepts them.
+    /// arguments.
     #[test]
     fn test_approve_hash_calldata_matches_contract_abi() {
         use ethers::abi::AbiEncode;
         use ethers::contract::EthCall;
 
-        let pool = KeyPool::derive(
-            "test test test test test test test test test test test junk",
-            0,
-            5,
-        )
-        .unwrap();
+        let pool = KeyPool::derive(TEST_MNEMONIC, 0, 5).unwrap();
         let hash = H256(ethers::utils::keccak256("en-2fa one-time key vector"));
-        let signature = pool.sign(1, hash).unwrap();
+        let validator = Address::from_str(MAINNET_VALIDATOR).unwrap();
+        let digest = compute_approval_digest(validator, 1, pool.root(), hash);
+        let signature = pool.sign(1, digest).unwrap();
         let call = ApproveHashCall {
             keys_root: pool.root().into(),
             hash: hash.into(),
@@ -1670,8 +1782,8 @@ mod tests {
             "0000000000000000000000000000000000000000000000000000000000000080",
             "0000000000000000000000000000000000000000000000000000000000000100",
             "0000000000000000000000000000000000000000000000000000000000000041",
-            "1922285795459eaa21fe63fca62abeadc676ff8ff684974a80c738057e8034c1",
-            "7e99b6eae9e571a6b15cab26049893be16ed06cde8f74ffaf813f59b1ec89cfb",
+            "22dc4b332cea6530ed840d2dcbeab6de39817309ff6ad581155552122805eda1",
+            "17d9684234abfcbc496bb0b17cad123ff880175b817918079aa5cc95600afadf",
             "1b00000000000000000000000000000000000000000000000000000000000000",
             "0000000000000000000000000000000000000000000000000000000000000003",
             "9867e386a1b56200fd13ad1dfa586e2cf724aff5278b218daba3a4f1fd0a419b",

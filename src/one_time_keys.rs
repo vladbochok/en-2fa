@@ -81,8 +81,9 @@ impl KeyPool {
         self.tree.proof(index)
     }
 
-    /// Signs `hash` with key `index`. Signing is deterministic (RFC 6979), so signing the same hash
-    /// again gives the same signature and exposes nothing new.
+    /// Signs `hash` with key `index`. For an approval, `hash` is the approval digest the contract
+    /// recomputes, never the execution hash itself. Signing is deterministic (RFC 6979), so signing the
+    /// same hash again gives the same signature and exposes nothing new.
     pub fn sign(&self, index: usize, hash: H256) -> Result<Signature> {
         let wallet = LocalWallet::from(self.signing_key(index)?);
         ensure!(
@@ -321,7 +322,6 @@ mod tests {
     }
 
     /// The expected signature is `cast wallet sign --no-hash` of the same hash with the same key.
-    /// The contract test `test_approveHash_acceptsEn2faServerApproval` submits it on-chain.
     #[test]
     fn signs_like_cast() {
         let pool = KeyPool::derive(TEST_MNEMONIC, 0, 5).unwrap();

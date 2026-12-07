@@ -36,8 +36,10 @@ cargo run -- keys-root          # needs only the SIGNER_* settings
 # owner: changeExecutionMultisigMember([<root>], [])
 ```
 
-Each approval sends the root, the hash, the key's signature and its Merkle proof. The node uses the
-keys in order and finds the first unused one on startup, so it needs no local state; run one node
+Each approval sends the root, the hash, the key's signature and its Merkle proof. The key signs the
+EIP-712 digest of `Approval(bytes32 keysRoot, bytes32 hash)`, which the contract recomputes: a
+signature can't be used for another member, and nobody can forge one from the key's public key,
+which the approval exposes. The node uses the keys in order and finds the first unused one on startup, so it needs no local state; run one node
 per pool. It warns when
 less than 10% of the pool is left. To rotate, set `SIGNER_FIRST_ACCOUNT` to the old value plus
 `SIGNER_POOL_SIZE`, print the new root, and have the owner swap the roots in one call:
