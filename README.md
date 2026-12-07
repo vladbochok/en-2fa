@@ -14,6 +14,41 @@ Or you can run it in the main mode like this:
 cargo run
 ```
 
+## One-time signing keys
+
+The node approves each batch with a fresh key, and the validator contract never accepts that key
+again. A key's public key is exposed only between its single signature and the approval that uses
+it, so the 2FA keeps working even if ECDSA keys become derivable from public keys. Two secrets are
+involved:
+
+- `PK` sends the `approveHash` transactions and pays their gas. It is not a multisig member.
+- `SIGNER_MNEMONIC` derives the pool of one-time keys: key `i` is
+  `m/44'/60'/<SIGNER_FIRST_ACCOUNT + i>'/0/0`, for `SIGNER_POOL_SIZE` keys (65536 by default; deriving
+  them takes about a second). Dedicate the mnemonic to this validator and chain, and never send a
+  transaction from its keys.
+
+The multisig member is the Merkle root of the pool's addresses, an OpenZeppelin
+`StandardMerkleTree.of(keys.map(k => [k]), ["address"])`. To join, print the root and have the
+validator owner add it:
+
+```shell
+cargo run -- keys-root          # needs only the SIGNER_* settings
+# owner: changeExecutionMultisigMember([<root>], [])
+```
+
+Each approval sends the root, the hash, the key's signature and its Merkle proof. The node uses the
+keys in order and finds the first unused one on startup, so it needs no local state; run one node
+per pool. It warns when
+less than 10% of the pool is left. To rotate, set `SIGNER_FIRST_ACCOUNT` to the old value plus
+`SIGNER_POOL_SIZE`, print the new root, and have the owner swap the roots in one call:
+`changeExecutionMultisigMember([<new root>], [<old root>])`. Then restart the node; it approves
+pending batches again with the new pool.
+
+Send approvals through a private RPC if you can: a key is exposed from the moment its signed
+transaction is broadcast until it is mined. If an approval reverts because its key was used by
+another approval, the node stops: treat it as a possible key compromise and have the owner remove
+the root.
+
 ## Docker
 
 Prebuilt images are published to GitHub Container Registry on every push to `main`:

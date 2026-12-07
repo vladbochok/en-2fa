@@ -20,14 +20,17 @@ mod merkle;
 use crate::merkle::{
     L1FetchConfig, MiniMerkleTree, initialize_merkle_tree, prepare_merkle_up_to_priority_op,
 };
+mod one_time_keys;
+use crate::one_time_keys::{KeyPool, key_leaf, process_proof};
 mod utils;
 
 abigen!(
     ExecutionMultisigValidator,
     r#"[
-        function approveHash(bytes32 _hash)
-        function individualApprovals(address signer, bytes32 hash) view returns (bool)
-        function executionMultisigMember(address signer) view returns (bool)
+        function approveHash(bytes32 _keysRoot, bytes32 _hash, bytes _signature, bytes32[] _proof)
+        function individualApprovals(bytes32 keysRoot, bytes32 hash) view returns (bool)
+        function executionMultisigMember(bytes32 keysRoot) view returns (bool)
+        function usedKeys(address key) view returns (bool)
         function getApprovals(bytes32 hash) view returns (uint256)
         function threshold() view returns (uint256)
         function executeBatchesSharedBridge(address _chainAddress, uint256 _processBatchFrom, uint256 _processBatchTo, bytes calldata _batchData)
@@ -107,20 +110,39 @@ sol! {
 #[derive(Parser, Debug)]
 #[command(
     name = "en-approvehash",
-    about = "Auto-approve zkSync batch execution hashes from EN DB (tx sent on Ethereum mainnet)"
+    about = "Auto-approve zkSync batch execution hashes from EN DB (tx sent on Ethereum mainnet)",
+    subcommand_negates_reqs = true
 )]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Ethereum mainnet JSON-RPC URL (for contract calls + sending tx)
-    #[arg(long, env = "ETH_RPC_URL")]
-    eth_rpc_url: String,
+    #[arg(long, env = "ETH_RPC_URL", required = true, hide_env_values = true)]
+    eth_rpc_url: Option<String>,
 
     /// Postgres connection string
-    #[arg(long, env = "DATABASE_URL")]
-    database_url: String,
+    #[arg(long, env = "DATABASE_URL", required = true, hide_env_values = true)]
+    database_url: Option<String>,
 
-    /// Private key hex string (0x...)
-    #[arg(long, env = "PK")]
-    pk: String,
+    /// Private key hex string (0x...) of the account that sends `approveHash` transactions and pays
+    /// their gas. It is not a multisig member: approvals are signed by one-time keys.
+    #[arg(long, env = "PK", required = true, hide_env_values = true)]
+    pk: Option<String>,
+
+    /// BIP-39 mnemonic of this node's one-time signing keys. Dedicate it to this validator: its keys
+    /// must never sign anything else.
+    #[arg(long, env = "SIGNER_MNEMONIC", required = true, hide_env_values = true)]
+    signer_mnemonic: Option<String>,
+
+    /// First hardened account of the key pool: key `i` is `m/44'/60'/<first + i>'/0/0`. When the pool
+    /// runs out, the next pool starts at `first + SIGNER_POOL_SIZE`.
+    #[arg(long, env = "SIGNER_FIRST_ACCOUNT", default_value_t = 0)]
+    signer_first_account: u32,
+
+    /// Number of keys in the pool. Each approval uses one key.
+    #[arg(long, env = "SIGNER_POOL_SIZE", default_value_t = 65_536)]
+    signer_pool_size: u32,
 
     /// Poll interval seconds
     #[arg(long, env = "POLL_INTERVAL_SECS", default_value_t = 3)]
@@ -131,16 +153,16 @@ struct Args {
     dry_run: u8,
 
     /// L1 chain address used as `_chainAddress` in executeBatchesSharedBridge calldata
-    #[arg(long, env = "CHAIN_ADDRESS")]
-    chain_address: String,
+    #[arg(long, env = "CHAIN_ADDRESS", required = true)]
+    chain_address: Option<String>,
 
     /// If not provided, default to the internal protocol version from the first batch.
     #[arg(long, env = "CHAIN_PROTOCOL_VERSION")]
     chain_protocol_version: Option<u16>,
 
     /// Address of the ExecutionMultisigValidator contract
-    #[arg(long, env = "VALIDATOR_ADDRESS")]
-    validator_address: String,
+    #[arg(long, env = "VALIDATOR_ADDRESS", required = true)]
+    validator_address: Option<String>,
 
     /// Settlement fee payer — the trailing `settlementFeePayer` argument of the v31+
     /// `executeBatchesSharedBridge` calldata. It is a pure off-chain eth_sender config value with no
@@ -165,6 +187,26 @@ struct Args {
     l1_log_scan_chunk: u64,
 }
 
+#[derive(clap::Subcommand, Debug)]
+enum Command {
+    /// Print the Merkle root of the one-time key pool and exit. The validator owner makes this node a
+    /// member by adding the root with `changeExecutionMultisigMember`. Needs only the SIGNER_* settings.
+    KeysRoot,
+}
+
+/// Returns a setting that clap requires whenever no subcommand is given.
+fn required<'a>(value: &'a Option<String>, name: &str) -> Result<&'a str> {
+    value
+        .as_deref()
+        .ok_or_else(|| anyhow!("{name} is required"))
+}
+
+/// This node's one-time key pool and the first key it has not used yet.
+struct OneTimeSigner {
+    pool: KeyPool,
+    next_key: usize,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     dotenv().ok();
@@ -177,13 +219,44 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
 
+    let started = std::time::Instant::now();
+    // dotenvy needs the phrase quoted, and `docker run --env-file` keeps the quotes.
+    let mnemonic = required(&args.signer_mnemonic, "SIGNER_MNEMONIC")?
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'');
+    let pool = KeyPool::derive(mnemonic, args.signer_first_account, args.signer_pool_size)
+        .context("Failed to derive the one-time key pool")?;
+
+    // Only the root goes to stdout, so that scripts can capture it.
+    if let Some(Command::KeysRoot) = args.command {
+        eprintln!(
+            "{} keys, {} to {}",
+            pool.len(),
+            pool.derivation_path(0),
+            pool.derivation_path(pool.len() - 1)
+        );
+        println!("{:?}", pool.root());
+        return Ok(());
+    }
+
+    info!(
+        keys_root = ?pool.root(),
+        keys = pool.len(),
+        first = %pool.derivation_path(0),
+        last = %pool.derivation_path(pool.len() - 1),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "One-time key pool derived"
+    );
+
+    let eth_rpc_url = required(&args.eth_rpc_url, "ETH_RPC_URL")?;
+
     // --- Ethereum mainnet provider + wallet (ALL contract calls go here) ---
     let http_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
         .build()
         .context("Failed to build HTTP client")?;
-    let rpc_url = url::Url::parse(&args.eth_rpc_url).context("Bad ETH_RPC_URL")?;
+    let rpc_url = url::Url::parse(eth_rpc_url).context("Bad ETH_RPC_URL")?;
     let http = ethers::providers::Http::new_with_client(rpc_url, http_client);
     let eth_provider = Provider::new(http).interval(Duration::from_millis(200));
 
@@ -195,43 +268,52 @@ async fn main() -> Result<()> {
         .context("Failed to fetch Ethereum chain id")?
         .as_u64();
 
-    let wallet: LocalWallet = args
-        .pk
+    let wallet: LocalWallet = required(&args.pk, "PK")?
         .parse::<LocalWallet>()
         .context("Failed to parse PK as a local wallet")?
         .with_chain_id(chain_id);
 
-    let signer_addr = wallet.address();
-    info!(%chain_id, %signer_addr, "Ethereum signer ready");
+    let sender_addr = wallet.address();
+    info!(%chain_id, %sender_addr, "Ethereum transaction sender ready");
 
     let client = Arc::new(SignerMiddleware::new(eth_provider.clone(), wallet));
-    let validator_addr = parse_address(&args.validator_address).context("Bad VALIDATOR_ADDRESS")?;
+    let validator_addr = parse_address(required(&args.validator_address, "VALIDATOR_ADDRESS")?)
+        .context("Bad VALIDATOR_ADDRESS")?;
     let contract = ExecutionMultisigValidator::new(validator_addr, client.clone());
 
     // --- Basic contract sanity checks (on Ethereum mainnet) ---
+    let keys_root = pool.root();
     let is_member = contract
-        .execution_multisig_member(signer_addr)
+        .execution_multisig_member(keys_root.into())
         .call()
         .await
         .context("Failed to read executionMultisigMember")?;
 
     if !is_member {
         warn!(
-            "Signer {} is NOT an executionMultisigMember; approveHash would revert NotSigner()",
-            signer_addr
+            "Keys root {:?} is NOT an executionMultisigMember; approveHash would revert NotSigner()",
+            keys_root
         );
         // TODO: restore after testing
 
         //     return Err(anyhow!(
-        //         "Signer {} is not an executionMultisigMember; approveHash would revert NotSigner()",
-        //         signer_addr
+        //         "Keys root {:?} is not an executionMultisigMember; approveHash would revert NotSigner()",
+        //         keys_root
         //     ));
     }
+
+    let next_key = find_first_unused_key(&contract, &pool).await?;
+    info!(
+        next_key,
+        remaining = pool.len() - next_key,
+        "Found the first unused one-time key"
+    );
+    let mut signer = OneTimeSigner { pool, next_key };
 
     let threshold = contract.threshold().call().await.unwrap_or_default();
     info!(%threshold, "Contract threshold read");
 
-    let chain_address = parse_address(&args.chain_address)?;
+    let chain_address = parse_address(required(&args.chain_address, "CHAIN_ADDRESS")?)?;
 
     // Parsed once here; only consumed by the v31+ encoding (see `encode_for_eth_tx`).
     let settlement_fee_payer = args
@@ -254,14 +336,14 @@ async fn main() -> Result<()> {
     // Config for backfilling priority-op leaves from L1 when the EN DB lacks them
     // (e.g. a snapshot-recovered node).
     let l1_fetch_cfg = L1FetchConfig {
-        eth_rpc_url: args.eth_rpc_url.clone(),
+        eth_rpc_url: eth_rpc_url.to_string(),
         chain_address,
         scan_from_block: args.l1_priority_scan_from_block,
         scan_chunk: args.l1_log_scan_chunk,
     };
 
     // --- DB (External Node Postgres) ---
-    let pool = PgPool::connect(&args.database_url)
+    let pool = PgPool::connect(required(&args.database_url, "DATABASE_URL")?)
         .await
         .context("Failed to connect to Postgres (DATABASE_URL)")?;
     let db = PostgresBatchDb::new(pool.clone());
@@ -293,7 +375,7 @@ async fn main() -> Result<()> {
             chain_id,
             &args,
             contract.clone(),
-            signer_addr,
+            &mut signer,
             &mut initial_mini_merkle_tree,
             settlement_fee_payer,
         )
@@ -325,7 +407,7 @@ async fn main() -> Result<()> {
                     chain_id,
                     &args,
                     contract.clone(),
-                    signer_addr,
+                    &mut signer,
                     &mut initial_mini_merkle_tree,
                     settlement_fee_payer,
                 )
@@ -349,7 +431,7 @@ async fn run_single_batch(
     chain_id: u64,
     args: &Args,
     contract: ExecutionMultisigValidator<SignerMiddleware<Provider<Http>, LocalWallet>>,
-    signer_addr: Address,
+    signer: &mut OneTimeSigner,
     initial_mini_merkle_tree: &mut MiniMerkleTree,
     settlement_fee_payer: Option<Address>,
 ) -> Result<()> {
@@ -382,11 +464,8 @@ async fn run_single_batch(
         compute_eip712_hash(contract.address(), chain_id, chain_address, from_batch, to_batch, &batch_data);
 
     // check already signed (on Ethereum mainnet)
-    let already = contract
-        .individual_approvals(signer_addr, approved_hash.into())
-        .call()
-        .await
-        .context("Failed to read individualApprovals")?;
+    let keys_root = signer.pool.root();
+    let already = approval_recorded(&contract, keys_root, approved_hash).await?;
 
     // Compare hashes - if this execute tx was already executed.
     'verify: {
@@ -469,20 +548,48 @@ async fn run_single_batch(
         "Approving hash (tx on Ethereum mainnet)"
     );
 
+    let key_index = next_unused_key(&contract, signer).await?;
+    let key = signer.pool.address(key_index);
+    let proof = signer.pool.proof(key_index);
+    if process_proof(key_leaf(key), &proof) != keys_root {
+        return Err(anyhow!(
+            "Proof of one-time key {} does not lead to keys root {:?}",
+            key_index,
+            keys_root
+        ));
+    }
+
     if args.dry_run == 1 {
-        warn!("DRY_RUN=1; not sending tx");
+        warn!(key_index, %key, "DRY_RUN=1; not signing or sending tx");
         return Ok(());
     }
 
+    // The signature exposes the key's public key: from here on the key must be used up by an
+    // approval that lands. Until then, `next_unused_key` keeps returning it.
+    let signature = signer.pool.sign(key_index, approved_hash)?;
+    info!(key_index, %key, path = %signer.pool.derivation_path(key_index), "Signed with one-time key");
+
     // avoid temporary-lifetime issue: bind call first
-    let call = contract.approve_hash(approved_hash.into());
+    let call = contract.approve_hash(
+        keys_root.into(),
+        approved_hash.into(),
+        Bytes::from(signature.to_vec()),
+        proof.iter().map(|node| node.0).collect(),
+    );
 
     // Estimate the gas and add a 50% buffer, so the tx does not run out of gas if the on-chain
     // state changes between estimation and inclusion.
-    let estimated_gas = call
-        .estimate_gas()
-        .await
-        .context("Failed to estimate gas for approveHash tx")?;
+    let estimated_gas = match call.estimate_gas().await {
+        Ok(estimated_gas) => estimated_gas,
+        Err(e) => {
+            // E.g. this node's own approval, sent before a restart, landed meanwhile.
+            if approval_recorded(&contract, keys_root, approved_hash).await? {
+                info!(batch=%l1_batch_number, hash=%approved_hash, "Approval landed meanwhile; skipping");
+                return Ok(());
+            }
+            return Err(e).context("Failed to estimate gas for approveHash tx");
+        }
+    };
     let gas_limit = estimated_gas * 3 / 2;
     debug!(%estimated_gas, %gas_limit, "Gas limit for approveHash tx (1.5x estimate)");
     let call = call.gas(gas_limit);
@@ -500,7 +607,105 @@ async fn run_single_batch(
         batch=%l1_batch_number,
         "approveHash mined"
     );
+
+    if receipt.status != Some(1u64.into()) {
+        // Anyone can submit an approval, so another transaction may have carried this signature.
+        if approval_recorded(&contract, keys_root, approved_hash).await? {
+            info!(batch=%l1_batch_number, hash=%approved_hash, "Approval recorded by another transaction");
+        } else if contract
+            .used_keys(key)
+            .call()
+            .await
+            .context("Failed to read usedKeys")?
+        {
+            return Err(anyhow!(
+                "One-time key {} ({:?}) was used by another approval before ours landed. The key may be \
+                 compromised: stop this node and have the validator owner remove keys root {:?}",
+                key_index,
+                key,
+                keys_root
+            ));
+        } else {
+            return Err(anyhow!(
+                "approveHash tx {:?} reverted",
+                receipt.transaction_hash
+            ));
+        }
+    }
+
+    signer.next_key = key_index + 1;
+    let remaining = signer.pool.len() - signer.next_key;
+    if remaining <= signer.pool.len() / 10 {
+        warn!(
+            remaining,
+            "One-time key pool is running out: rotate to the next pool"
+        );
+    }
     Ok(())
+}
+
+async fn approval_recorded(
+    contract: &ExecutionMultisigValidator<SignerMiddleware<Provider<Http>, LocalWallet>>,
+    keys_root: H256,
+    hash: H256,
+) -> Result<bool> {
+    contract
+        .individual_approvals(keys_root.into(), hash.into())
+        .call()
+        .await
+        .context("Failed to read individualApprovals")
+}
+
+/// Index of the first unused key, found by binary search. The node uses keys in index order, so
+/// the used ones form a prefix of the pool.
+async fn find_first_unused_key(
+    contract: &ExecutionMultisigValidator<SignerMiddleware<Provider<Http>, LocalWallet>>,
+    pool: &KeyPool,
+) -> Result<usize> {
+    let (mut low, mut high) = (0, pool.len());
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let used = contract
+            .used_keys(pool.address(mid))
+            .call()
+            .await
+            .context("Failed to read usedKeys")?;
+        if used {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(low)
+}
+
+/// Returns the first key from `signer.next_key` on that no approval has used yet.
+async fn next_unused_key(
+    contract: &ExecutionMultisigValidator<SignerMiddleware<Provider<Http>, LocalWallet>>,
+    signer: &mut OneTimeSigner,
+) -> Result<usize> {
+    while signer.next_key < signer.pool.len() {
+        let key = signer.pool.address(signer.next_key);
+        let used = contract
+            .used_keys(key)
+            .call()
+            .await
+            .context("Failed to read usedKeys")?;
+        if !used {
+            return Ok(signer.next_key);
+        }
+        warn!(
+            key_index = signer.next_key,
+            %key,
+            "One-time key was used by an approval this node did not expect; skipping it"
+        );
+        signer.next_key += 1;
+    }
+    Err(anyhow!(
+        "All {} one-time keys of keys root {:?} are used: rotate to a new pool",
+        signer.pool.len(),
+        signer.pool.root()
+    ))
 }
 
 fn parse_address(s: &str) -> Result<Address> {
@@ -1433,6 +1638,58 @@ mod tests {
             Token::Array(vec![]),
         ]));
         utils::decode_first_priority_op_paths(&payload);
+    }
+
+    /// The approval for the `one_time_keys` test vector, encoded as `run_single_batch` sends it, must
+    /// equal `cast calldata "approveHash(bytes32,bytes32,bytes,bytes32[])" ...` with the same
+    /// arguments. The era-contracts test `test_approveHash_acceptsEn2faServerApproval` accepts them.
+    #[test]
+    fn test_approve_hash_calldata_matches_contract_abi() {
+        use ethers::abi::AbiEncode;
+        use ethers::contract::EthCall;
+
+        let pool = KeyPool::derive(
+            "test test test test test test test test test test test junk",
+            0,
+            5,
+        )
+        .unwrap();
+        let hash = H256(ethers::utils::keccak256("en-2fa one-time key vector"));
+        let signature = pool.sign(1, hash).unwrap();
+        let call = ApproveHashCall {
+            keys_root: pool.root().into(),
+            hash: hash.into(),
+            signature: Bytes::from(signature.to_vec()),
+            proof: pool.proof(1).iter().map(|node| node.0).collect(),
+        };
+
+        let expected = concat!(
+            "9e7d56d7",
+            "fef0cf5a93f4da64d140ce2c8a71770564d2b58847e693f4a2e5b3606dc075df",
+            "a52840ac95eb76048b1e5ddd8ba3051ad356505c1aefbd17a47f6018308c971a",
+            "0000000000000000000000000000000000000000000000000000000000000080",
+            "0000000000000000000000000000000000000000000000000000000000000100",
+            "0000000000000000000000000000000000000000000000000000000000000041",
+            "1922285795459eaa21fe63fca62abeadc676ff8ff684974a80c738057e8034c1",
+            "7e99b6eae9e571a6b15cab26049893be16ed06cde8f74ffaf813f59b1ec89cfb",
+            "1b00000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000003",
+            "9867e386a1b56200fd13ad1dfa586e2cf724aff5278b218daba3a4f1fd0a419b",
+            "d791b4384f11048b2330e9ec924a5c80226526b5e9d7f65537637981af4d404f",
+            "005f59c2268e3481a8407b7c7248fc03e603df7ba0475fefa8597579b945ae35",
+        );
+        assert_eq!(hex::encode(call.encode()), expected);
+
+        // Selectors of the views the node reads, from `cast sig`.
+        assert_eq!(UsedKeysCall::selector(), [0x4b, 0x29, 0xa2, 0xb1]);
+        assert_eq!(
+            IndividualApprovalsCall::selector(),
+            [0x3f, 0xec, 0xcd, 0xb8]
+        );
+        assert_eq!(
+            ExecutionMultisigMemberCall::selector(),
+            [0xbe, 0xb3, 0x89, 0x2d]
+        );
     }
 
     #[test]

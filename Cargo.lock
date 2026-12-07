@@ -2043,6 +2043,8 @@ dependencies = [
  "anyhow",
  "async-trait",
  "clap",
+ "coins-bip32",
+ "coins-bip39",
  "dotenvy",
  "ethers",
  "hex",
