@@ -234,6 +234,10 @@ struct KeyApproval {
 /// `HashApproved(bytes32 indexed keysRoot, address indexed key, bytes32 indexed hash)`.
 const HASH_APPROVED_EVENT: &str = "HashApproved(bytes32,address,bytes32)";
 
+/// How long to keep polling for the receipt of an approveHash tx that the RPC stopped returning.
+const LOST_TX_RECEIPT_WAIT: Duration = Duration::from_secs(300);
+const LOST_TX_RECEIPT_POLL: Duration = Duration::from_secs(6);
+
 #[tokio::main]
 async fn main() -> Result<()> {
     dotenv().ok();
@@ -616,6 +620,7 @@ async fn run_single_batch(
 
     if already {
         info!(batch=%l1_batch_number, hash=%approved_hash, "Already approved; skipping");
+        skip_key_of_landed_approval(&contract, signer, approved_hash, args.l1_log_scan_chunk).await?;
         return Ok(());
     }
 
@@ -685,11 +690,23 @@ async fn run_single_batch(
     let call = call.gas(gas_limit);
 
     let pending = call.send().await.context("Failed to send approveHash tx")?;
+    let tx_hash = *pending;
 
-    let receipt = pending
-        .await
-        .context("Failed while awaiting receipt")?
-        .ok_or_else(|| anyhow!("Tx dropped from mempool / no receipt"))?;
+    let receipt = match pending.await.context("Failed while awaiting receipt")? {
+        Some(receipt) => receipt,
+        // ethers reports a tx as dropped when the RPC does not return it, which a load-balanced RPC
+        // does while the tx is still pending. Exiting here would restart the node with the key still
+        // unused on chain, so wait for the tx instead.
+        None => match wait_for_receipt(&contract, tx_hash).await {
+            Some(receipt) => receipt,
+            None if approval_recorded(&contract, keys_root, approved_hash).await? => {
+                info!(batch=%l1_batch_number, hash=%approved_hash, tx=?tx_hash, "Approval recorded although the RPC lost the tx");
+                signer.next_key = key_index + 1;
+                return Ok(());
+            }
+            None => return Err(anyhow!("Tx {:?} dropped from mempool / no receipt", tx_hash)),
+        },
+    };
 
     info!(
         tx=%receipt.transaction_hash,
@@ -744,6 +761,58 @@ async fn approval_recorded(
         .call()
         .await
         .context("Failed to read individualApprovals")
+}
+
+/// Moves `next_key` past this node's approval of `hash` when that approval landed after the node
+/// started. An approval sent before a restart can still be pending when the startup scan picks
+/// `next_key`; once it lands, its batch is skipped as already approved, and without this the next
+/// batch would find `next_key` used for another hash and stop the node as if someone else held the
+/// key. Only an approval of exactly `hash`, which this node computed, moves the key: any other use is
+/// left for `next_unused_key` to report.
+async fn skip_key_of_landed_approval(
+    contract: &ExecutionMultisigValidator<SignerMiddleware<Provider<Http>, LocalWallet>>,
+    signer: &mut OneTimeSigner,
+    hash: H256,
+    scan_chunk: u64,
+) -> Result<()> {
+    let key_index = signer.next_key;
+    if key_index >= signer.pool.len() {
+        return Ok(());
+    }
+    let key = signer.pool.address(key_index);
+    let used = contract
+        .used_keys(key)
+        .call()
+        .await
+        .context("Failed to read usedKeys")?;
+    if !used {
+        return Ok(());
+    }
+    let approval = find_key_approval(contract, signer.pool.root(), key, scan_chunk).await?;
+    if approval.hash == hash {
+        info!(key_index, %key, %hash, tx = ?approval.tx, "This node's approval from before the restart landed; moving to the next key");
+        signer.next_key = key_index + 1;
+    }
+    Ok(())
+}
+
+/// Polls for the receipt of `tx_hash` for up to `LOST_TX_RECEIPT_WAIT`, after ethers reported the tx
+/// as dropped. RPC errors count as "not yet".
+async fn wait_for_receipt(
+    contract: &ExecutionMultisigValidator<SignerMiddleware<Provider<Http>, LocalWallet>>,
+    tx_hash: H256,
+) -> Option<TransactionReceipt> {
+    warn!(tx = ?tx_hash, "RPC lost the approveHash tx; waiting for its receipt");
+    let started = std::time::Instant::now();
+    while started.elapsed() < LOST_TX_RECEIPT_WAIT {
+        match contract.client().get_transaction_receipt(tx_hash).await {
+            Ok(Some(receipt)) => return Some(receipt),
+            Ok(None) => {}
+            Err(e) => warn!(tx = ?tx_hash, "Failed to read the receipt: {}", e),
+        }
+        sleep(LOST_TX_RECEIPT_POLL).await;
+    }
+    None
 }
 
 /// Index of the first unused key, found by binary search. The node uses keys in index order, so
